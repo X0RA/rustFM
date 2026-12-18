@@ -93,20 +93,23 @@ pub fn startup(collection: &str, delay: Duration, concurrency: usize) {
     );
 }
 
-pub fn summary(total: usize, failed: usize, inserted: usize, elapsed: Duration) {
+pub fn summary(total: usize, failed: usize, inserted: usize, skipped: usize, elapsed: Duration) {
     let ok = total - failed;
     let plays = match inserted {
         0 => "No new plays".to_owned(),
         1 => "1 new play".to_owned(),
         n => format!("{n} new plays"),
     };
-    let status = if total == 0 {
+    let mut status = if total == 0 {
         "No accounts configured".to_owned()
     } else if failed == 0 {
         format!("{ok}/{total} synced")
     } else {
         format!("{ok}/{total} synced  ·  {failed} failed")
     };
+    if skipped > 0 {
+        status.push_str(&format!("  ·  {skipped} skipped"));
+    }
     let duration = if elapsed.as_secs() == 0 {
         format!("{}ms", elapsed.as_millis())
     } else {
@@ -116,6 +119,7 @@ pub fn summary(total: usize, failed: usize, inserted: usize, elapsed: Duration) 
         accounts = total,
         failed,
         inserted,
+        skipped,
         elapsed_ms = elapsed.as_millis() as u64,
         "{plays}  ·  {status}  ·  {duration}"
     );

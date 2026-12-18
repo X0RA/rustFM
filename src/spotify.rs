@@ -1,5 +1,8 @@
 use std::{
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -24,6 +27,7 @@ pub struct Spotify {
     history: Url,
     token_url: Url,
     rate_limit: Mutex<Instant>,
+    stopping: AtomicBool,
 }
 
 impl Spotify {
@@ -39,6 +43,7 @@ impl Spotify {
             history: Url::parse("https://api.spotify.com/v1/me/player/recently-played")?,
             token_url: Url::parse("https://accounts.spotify.com/api/token")?,
             rate_limit: Mutex::new(Instant::now()),
+            stopping: AtomicBool::new(false),
         })
     }
 
@@ -71,6 +76,10 @@ impl Spotify {
         Ok(url)
     }
 
+    pub fn stop_refreshes(&self) {
+        self.stopping.store(true, Ordering::Relaxed);
+    }
+
     async fn wait_for_cooldown(&self) -> Result<()> {
         // Other requests can extend this shared deadline. Bound our total wait.
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -97,6 +106,12 @@ impl Spotify {
         // token may already have rotated if we lost the POST response.
         for attempt in 0..3 {
             self.wait_for_cooldown().await?;
+            // Finish any refresh already sent, but never start a new rotation
+            // during the shutdown grace period, including after a cooldown.
+            ensure!(
+                history || !self.stopping.load(Ordering::Relaxed),
+                "token refresh deferred during shutdown"
+            );
             let req = request
                 .try_clone()
                 .context("unrepeatable Spotify request")?;

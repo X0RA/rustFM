@@ -10,7 +10,7 @@ mod tracker;
 use crate::{crypto::TokenCipher, spotify::Spotify, store::Store};
 use anyhow::{Context, Result, ensure};
 use std::{env, path::Path, time::Duration};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout_at};
 use tracing::{Level, error, info, warn};
 
 fn required(key: &str) -> Result<String> {
@@ -82,7 +82,7 @@ async fn main() -> Result<()> {
     let mut load_failure = None;
     let stop = shutdown();
     tokio::pin!(stop);
-    loop {
+    let deadline = loop {
         let cycle = tracker::cycle(&store, &spotify, concurrency, &mut failures);
         tokio::pin!(cycle);
         tokio::select! {
@@ -102,20 +102,25 @@ async fn main() -> Result<()> {
             }
             signal = &mut stop => {
                 signal?;
+                let deadline = Instant::now() + Duration::from_secs(30);
+                spotify.stop_refreshes();
                 info!("Finishing the current poll before shutdown");
-                if timeout(Duration::from_secs(30), cycle).await.is_err() {
+                if timeout_at(deadline, cycle).await.is_err() {
                     warn!("Shutdown timed out. Unfinished polls will resume from saved plays.");
                 }
-                break;
+                break deadline;
             }
         }
         tokio::select! {
             _ = sleep(delay) => (),
             signal = &mut stop => {
                 signal?;
-                break;
+                break Instant::now() + Duration::from_secs(30);
             }
         }
+    };
+    if timeout_at(deadline, store::drain()).await.is_err() {
+        warn!("Shutdown deadline reached with pending MongoDB operations");
     }
     info!("bunFM stopped");
     Ok(())

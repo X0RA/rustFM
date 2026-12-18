@@ -46,7 +46,9 @@ and separate machine-readable fields.
 
 Each poll reports confirmed inserts, synced accounts, failures and elapsed time.
 Confirmed writes still count if that account fails later in the same poll.
-Warnings count malformed items without logging their contents.
+The summary counts skipped items on each poll, including repeated items in
+the overlap. Warnings appear when the count for a particular reason changes
+to a nonzero value. The logs omit the contents of rejected documents.
 A warning appears when an account first fails or the reason changes.
 Unchanged failures still count in each summary and retry on every poll.
 A recovery message appears when that account succeeds again.
@@ -72,7 +74,11 @@ that Spotify exposes, up to 50 items per page. Switching back resumes from
 `spotify_songs`. The worker ignores and preserves the legacy `lastPlayedAtCursor`
 on user records. Both collections still share account credentials.
 
-The worker rechecks the ten minutes leading up to the latest saved play,
+Future-dated plays are left in place and ignored when choosing the resume
+point. The worker warns once and uses the newest play at or before the
+current time. If none exists, it requests the available recent history.
+
+The worker rechecks the ten minutes leading up to the latest eligible play,
 including both endpoints. This covers late arrivals and plays sharing a timestamp.
 Deterministic IDs ensure that replays of saved records leave them unchanged.
 Plays that arrive outside this window or disappear from Spotify's recent
@@ -102,17 +108,26 @@ chain longer than 20 pages stops that poll without committing a partial page
 sequence. Individual malformed items are skipped. Valid plays are upserted
 oldest first so the next poll can resume after an interrupted write.
 
-Database calls have a 20-second wait limit. In-flight operations may finish
-later, with at most 32 outstanding. Check the next poll for the stored result.
-A duplicate key warning can indicate a conflicting play ID. The worker reports
-database error categories without printing raw documents.
+On a duplicate key, the worker checks whether the saved document represents
+the same play, including legacy timestamps stored as RFC 3339 strings. It
+leaves matching plays alone and skips conflicting keys or documents rejected
+by MongoDB validation so later plays can still be saved. Skipped plays can be
+retried while they remain in the overlap. Fix the underlying data or validation
+rule promptly to avoid a gap. Other write errors stop that account's batch.
+
+MongoDB reads have a 15-second server execution limit. The overall wait
+limit is 20 seconds, including the wait for an available operation slot.
+In-flight requests may finish later, with at most 32 outstanding. A slot
+timeout has a separate log message.
 
 Spotify requests have up to three attempts. History reads retry transient
 failures, including interrupted response bodies. Token refreshes avoid immediate
 retries after ambiguous failures because the token may already have rotated.
 Rate limits apply across accounts. The worker bounds the shared cooldown to
 1–600 seconds and defers waits over 30 seconds to the next cycle. SIGTERM and
-SIGINT allow an active cycle up to 30 seconds to finish.
+SIGINT stop new token refreshes and allow up to 30 seconds total for the
+current poll and outstanding database operations to finish. A forced shutdown
+or a stalled token write past this deadline can still require a new sign-in.
 
 ## Verification
 
@@ -122,7 +137,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-For the two database integration tests, point `TEST_MONGO_URL` at a disposable
+For the database integration tests, point `TEST_MONGO_URL` at a disposable
 MongoDB instance. These tests use a local mock Spotify server and randomly
 named databases. They attempt cleanup on success, errors and assertion panics.
 

@@ -13,7 +13,7 @@ use crate::{
     crypto::TokenCipher,
     models::Play,
     spotify::Spotify,
-    store::{Account, HistoryStore, Store},
+    store::{Account, HistoryStore, PlayWrite, Store},
     tracker::{OVERLAP_MS, SyncResult, cycle, poll},
 };
 
@@ -190,8 +190,11 @@ async fn round_trip(uri: &str, name: &str) -> Result<()> {
         .songs
         .insert_one(doc! {"userEmail": EMAIL, "playedAt":bson::DateTime::from_millis(TIME+999999)})
         .await?;
-    assert_eq!(original.latest_play(EMAIL).await?, Some(TIME + 999999));
-    assert_eq!(db.latest_play(EMAIL).await?, None);
+    assert_eq!(
+        original.latest_play(EMAIL, None).await?,
+        Some(TIME + 999999)
+    );
+    assert_eq!(db.latest_play(EMAIL, None).await?, None);
     Mock::given(path(HISTORY))
         .and(header("Authorization", "Bearer stale"))
         .respond_with(ResponseTemplate::new(401))
@@ -241,7 +244,7 @@ async fn round_trip(uri: &str, name: &str) -> Result<()> {
     assert_eq!(db.songs.count_documents(doc! {}).await?, 0);
     let row = &db.accounts().await?[0];
     let account = Account::read(row, &db.cipher)?;
-    assert_eq!(db.latest_play(EMAIL).await?, None);
+    assert_eq!(db.latest_play(EMAIL, None).await?, None);
     assert_eq!(account.refresh, "rotated");
     assert_eq!(account.access, "valid");
     assert!(
@@ -251,15 +254,18 @@ async fn round_trip(uri: &str, name: &str) -> Result<()> {
     );
     cycle(&db, &spotify, 2, &mut failures).await?;
     assert_eq!(db.songs.count_documents(doc! {}).await?, 2);
-    assert_eq!(db.latest_play(EMAIL).await?, Some(TIME + 240000));
-    assert_eq!(original.latest_play(EMAIL).await?, Some(TIME + 999999));
+    assert_eq!(db.latest_play(EMAIL, None).await?, Some(TIME + 240000));
+    assert_eq!(
+        original.latest_play(EMAIL, None).await?,
+        Some(TIME + 999999)
+    );
     let user = db.users.find_one(doc! {"email": EMAIL}).await?.unwrap();
     assert_eq!(user.get_i64("lastPlayedAtCursor")?, TIME + 999999);
     server.verify().await;
     server.reset().await;
 
-    // Fail in the middle of a newest-first page. Even the track at the
-    // same timestamp as the last successful write must be recoverable.
+    // A conflicting ID must not block later plays. Removing the conflict
+    // within the overlap lets the next poll fill the gap without overwriting.
     let first = item("2026-01-01T10:12:00.123Z");
     let mut conflict = first.clone();
     conflict["track"]["id"] = json!("second");
@@ -267,7 +273,7 @@ async fn round_trip(uri: &str, name: &str) -> Result<()> {
     let song = serde_json::from_value::<Play>(conflict.clone())?.document(EMAIL)?;
     let key = song.get_str("_id")?;
     db.songs.insert_one(doc! {"_id":key,"userEmail":"unrelated", "playedAt":bson::DateTime::from_millis(TIME+999999)}).await?;
-    for after in [TIME + 240000, TIME + 420000] {
+    for after in [TIME + 240000, TIME + 600000] {
         Mock::given(query_param("after", (after - OVERLAP_MS - 1).to_string()))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(json!({"items":[last,first,conflict]})),
@@ -276,11 +282,17 @@ async fn round_trip(uri: &str, name: &str) -> Result<()> {
             .mount(&server)
             .await;
     }
-    assert_eq!(cycle(&db, &spotify, 2, &mut failures).await?, 1);
-    let error = db.insert_play(song.clone()).await.unwrap_err().to_string();
-    assert!(error.contains("11000"));
-    assert!(!error.contains(EMAIL) && !error.contains(key));
-    assert_eq!(db.latest_play(EMAIL).await?, Some(TIME + 420000));
+    assert_eq!(cycle(&db, &spotify, 2, &mut failures).await?, 2);
+    assert_eq!(db.insert_play(song.clone()).await?, PlayWrite::Conflict);
+    assert_eq!(db.latest_play(EMAIL, None).await?, Some(TIME + 600000));
+    assert_eq!(
+        db.songs
+            .find_one(doc! {"_id":key})
+            .await?
+            .unwrap()
+            .get_str("userEmail")?,
+        "unrelated"
+    );
     db.songs.delete_one(doc! {"_id":key}).await?;
     db.songs
         .update_one(
@@ -288,7 +300,7 @@ async fn round_trip(uri: &str, name: &str) -> Result<()> {
             doc! {"$set":{"title":"Already saved"}},
         )
         .await?;
-    assert_eq!(cycle(&db, &spotify, 2, &mut failures).await?, 2);
+    assert_eq!(cycle(&db, &spotify, 2, &mut failures).await?, 1);
     assert_eq!(db.songs.count_documents(doc! {}).await?, 5);
     assert_eq!(
         db.songs
@@ -296,13 +308,16 @@ async fn round_trip(uri: &str, name: &str) -> Result<()> {
             .await?,
         1
     );
-    assert_eq!(db.latest_play(EMAIL).await?, Some(TIME + 600000));
+    assert_eq!(db.latest_play(EMAIL, None).await?, Some(TIME + 600000));
     // Local files must omit songId on new writes, and match older null fields.
     let mut local = item("2026-01-01T10:20:00.000Z");
     local["track"] = json!({"is_local":true,"id":null,"name":"demo"});
     let local_song = serde_json::from_value::<Play>(local.clone())?.document(EMAIL)?;
     let filter = doc! {"_id":local_song.get_str("_id")?};
-    assert!(db.insert_play(local_song.clone()).await?);
+    assert_eq!(
+        db.insert_play(local_song.clone()).await?,
+        PlayWrite::Inserted
+    );
     assert!(
         !db.songs
             .find_one(filter.clone())
@@ -316,7 +331,7 @@ async fn round_trip(uri: &str, name: &str) -> Result<()> {
     local["track"]["id"] = json!("");
     let empty_id = serde_json::from_value::<Play>(local)?.document(EMAIL)?;
     assert_eq!(local_song, empty_id);
-    assert!(!db.insert_play(empty_id).await?);
+    assert_eq!(db.insert_play(empty_id).await?, PlayWrite::Existing);
 
     // A concurrent sign-in must win over a stale refresh.
     let mut stale = Account::read(&db.accounts().await?[0], &db.cipher)?;
@@ -400,7 +415,7 @@ async fn discovery(uri: &str, name: &str) -> Result<()> {
     let account = Account::read(&row, &db.cipher)?;
     assert_eq!(account.refresh, "expired");
     assert_eq!(account.access, "valid");
-    assert_eq!(db.latest_play(EMAIL).await?, Some(TIME));
+    assert_eq!(db.latest_play(EMAIL, None).await?, Some(TIME));
     assert!(!row.contains_key("lastPlayedAtCursor"));
     Ok(())
 }
@@ -409,6 +424,7 @@ async fn discovery(uri: &str, name: &str) -> Result<()> {
 struct MemoryStore {
     latest: Option<i64>,
     plays: std::cell::RefCell<Vec<bson::Document>>,
+    fail_at: Option<usize>,
 }
 
 impl HistoryStore for MemoryStore {
@@ -417,13 +433,19 @@ impl HistoryStore for MemoryStore {
         Ok(())
     }
 
-    async fn insert_play(&self, song: bson::Document) -> Result<bool> {
+    async fn insert_play(&self, song: bson::Document) -> Result<PlayWrite> {
+        anyhow::ensure!(
+            self.fail_at != Some(self.plays.borrow().len()),
+            "simulated timeout"
+        );
         self.plays.borrow_mut().push(song);
-        Ok(true)
+        Ok(PlayWrite::Inserted)
     }
 
-    async fn latest_play(&self, _: &str) -> Result<Option<i64>> {
-        Ok(self.latest)
+    async fn latest_play(&self, _: &str, through: Option<i64>) -> Result<Option<i64>> {
+        Ok(self
+            .latest
+            .filter(|at| through.is_none_or(|limit| *at <= limit)))
     }
 }
 
@@ -481,7 +503,7 @@ async fn late_plays_and_malformed_items_are_isolated() -> Result<()> {
         .await;
     let mut result = SyncResult::default();
     poll(&db, &spotify, fixture()?, &mut result).await?;
-    assert_eq!(result.skipped, 3);
+    assert_eq!(result.issues.malformed, 3);
     assert_eq!(result.inserted, 2);
     assert_eq!(
         db.plays.borrow()[0]
@@ -656,5 +678,124 @@ async fn interrupted_history_body_retries_but_invalid_json_does_not() -> Result<
     let error = spotify.page(&url, "token").await.err().unwrap();
     assert!(error.to_string().contains("invalid JSON"));
     server.await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable TEST_MONGO_URL"]
+async fn legacy_and_invalid_records_do_not_block_history() -> Result<()> {
+    database_test(record_rejections).await
+}
+
+async fn record_rejections(uri: &str, name: &str) -> Result<()> {
+    let db = Store::connect(uri, name, "users", "songs", TokenCipher::new("")).await?;
+    let server = MockServer::start().await;
+    let spotify = api(&server)?;
+    let past = item("2026-01-01T10:05:00.123Z");
+    let legacy = item("2026-01-01T10:06:00.123Z");
+    let mut rejected = item("2026-01-01T10:07:00.123Z");
+    rejected["track"]["id"] = json!("invalid");
+    let later = item("2026-01-01T10:08:00.123Z");
+    let saved = serde_json::from_value::<Play>(past)?.document(EMAIL)?;
+    let legacy_song = serde_json::from_value::<Play>(legacy.clone())?.document(EMAIL)?;
+    let mut as_string = legacy_song.clone();
+    as_string.insert("playedAt", "2026-01-01T11:06:00.123+01:00");
+    db.songs
+        .insert_many([
+            saved,
+            as_string,
+            doc! {"userEmail":EMAIL,"playedAt":bson::DateTime::from_millis(4102444800000_i64)},
+        ])
+        .await?;
+    assert_eq!(db.insert_play(legacy_song).await?, PlayWrite::Existing);
+    db.songs
+        .client()
+        .database(name)
+        .run_command(doc! {
+            "collMod":"songs","validator":{"songId":{"$ne":"invalid"}}
+        })
+        .await?;
+    Mock::given(query_param("after", (TIME - OVERLAP_MS - 1).to_string()))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"items":[later,rejected,legacy]})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut stats = SyncResult::default();
+    poll(&db, &spotify, fixture()?, &mut stats).await?;
+    assert!(stats.issues.future);
+    assert_eq!(stats.issues.conflicts, 0);
+    assert_eq!(stats.issues.invalid, 1);
+    assert_eq!(stats.inserted, 1);
+    assert_eq!(
+        db.latest_play(EMAIL, Some(chrono::Utc::now().timestamp_millis()))
+            .await?,
+        Some(TIME + 180000)
+    );
+    assert_eq!(db.songs.count_documents(doc! {}).await?, 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ambiguous_write_stops_in_order_and_preserves_the_count() -> Result<()> {
+    let server = MockServer::start().await;
+    let spotify = api(&server)?;
+    let db = MemoryStore {
+        fail_at: Some(1),
+        ..Default::default()
+    };
+    Mock::given(path(HISTORY)).respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        "items":[item("2026-01-01T10:07:00Z"),item("2026-01-01T10:06:00Z"),item("2026-01-01T10:05:00.123Z")]
+    }))).mount(&server).await;
+    let mut stats = SyncResult::default();
+    assert!(poll(&db, &spotify, fixture()?, &mut stats).await.is_err());
+    assert_eq!(stats.inserted, 1);
+    assert_eq!(db.plays.borrow().len(), 1);
+    assert_eq!(
+        db.plays.borrow()[0]
+            .get_datetime("playedAt")?
+            .timestamp_millis(),
+        TIME
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_finishes_current_refresh_and_prevents_the_next() -> Result<()> {
+    let server = MockServer::start().await;
+    let spotify = api(&server)?;
+    let sent = std::sync::Arc::new(tokio::sync::Notify::new());
+    let marker = sent.clone();
+    Mock::given(path("/api/token"))
+        .respond_with(move |_: &wiremock::Request| {
+            marker.notify_one();
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(50))
+                .set_body_json(json!({
+                    "access_token":"renewed","refresh_token":"rotated","expires_in":3600
+                }))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path(HISTORY))
+        .and(header("Authorization", "Bearer renewed"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[]})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let db = MemoryStore::default();
+    let mut account = fixture()?;
+    account.expires = 0;
+    let mut stats = SyncResult::default();
+    let (result, ()) = tokio::join!(poll(&db, &spotify, account, &mut stats), async {
+        tokio::time::timeout(Duration::from_secs(3), sent.notified())
+            .await
+            .unwrap();
+        spotify.stop_refreshes();
+    });
+    result?;
+    assert!(spotify.refresh("another").await.is_err());
     Ok(())
 }

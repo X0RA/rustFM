@@ -10,7 +10,7 @@ use crate::{
     logging::{self, short_id},
     models::Play,
     spotify::Spotify,
-    store::{Account, HistoryStore, Store},
+    store::{Account, HistoryStore, PlayWrite, Store},
 };
 
 // Revisit the last ten minutes so plays arriving out of order can still be inserted.
@@ -20,7 +20,7 @@ const MAX_PAGES: usize = 20;
 #[derive(Default)]
 pub struct SyncResult {
     pub inserted: usize,
-    pub skipped: usize,
+    pub issues: Issues,
     pages: usize,
     latest: Option<i64>,
 }
@@ -38,7 +38,14 @@ pub async fn poll(
         store.save_token(&mut account, token).await?;
     }
 
-    progress.latest = store.latest_play(&account.email).await?;
+    progress.latest = store.latest_play(&account.email, None).await?;
+    let now = chrono::Utc::now().timestamp_millis();
+    if progress.latest.is_some_and(|at| at > now) {
+        // Use the real last play, even if it was days ago. Clamping to now
+        // would silently drop all but ten minutes of available history.
+        progress.issues.future = true;
+        progress.latest = store.latest_play(&account.email, Some(now)).await?;
+    }
     let since = progress.latest.map(|at| at.saturating_sub(OVERLAP_MS));
     // Spotify's "after" is exclusive. Include the millisecond at the boundary.
     let mut url = spotify.first_page(since.map(|at| at.saturating_sub(1)));
@@ -69,7 +76,7 @@ pub async fn poll(
         }
         for item in page.items {
             let Ok(play) = serde_json::from_value::<Play>(item) else {
-                progress.skipped += 1;
+                progress.issues.malformed += 1;
                 continue;
             };
             let at = play.played_at.timestamp_millis();
@@ -78,7 +85,7 @@ pub async fn poll(
             }
             match play.document(&account.email) {
                 Ok(song) => pending.push((at, song)),
-                Err(_) => progress.skipped += 1,
+                Err(_) => progress.issues.malformed += 1,
             }
         }
         let Some(next) = page.next else { break };
@@ -88,30 +95,79 @@ pub async fn poll(
     // owned by the caller so a failed write cannot erase acknowledged counts.
     pending.sort_by_key(|(at, _)| *at);
     for (_, song) in pending {
-        if store.insert_play(song).await? {
-            progress.inserted += 1;
+        match store.insert_play(song).await? {
+            PlayWrite::Inserted => progress.inserted += 1,
+            PlayWrite::Existing => (),
+            PlayWrite::Conflict => progress.issues.conflicts += 1,
+            PlayWrite::Invalid => progress.issues.invalid += 1,
         }
     }
     Ok(())
 }
 
+#[derive(Default, Copy, Clone, Eq, PartialEq)]
+pub struct Issues {
+    pub malformed: usize,
+    pub conflicts: usize,
+    pub invalid: usize,
+    pub future: bool,
+}
+
 #[derive(Default)]
-pub struct Failures(HashMap<String, String>);
+pub struct Failures {
+    errors: HashMap<String, String>,
+    warnings: HashMap<String, Issues>,
+}
 
 impl Failures {
+    fn notices(&mut self, previous: &Self, id: &str, issues: Issues) {
+        if issues == Issues::default() {
+            return;
+        }
+        self.warnings.insert(id.to_owned(), issues);
+        let last = previous.warnings.get(id).copied().unwrap_or_default();
+        if issues.future && !last.future {
+            warn!(
+                account = id,
+                "#{}  ·  Ignoring future-dated plays when resuming",
+                short_id(id)
+            );
+        }
+        for (count, old, reason) in [
+            (
+                issues.malformed,
+                last.malformed,
+                "malformed Spotify history",
+            ),
+            (issues.conflicts, last.conflicts, "conflicting MongoDB key"),
+            (issues.invalid, last.invalid, "MongoDB validation failed"),
+        ] {
+            if count > 0 && count != old {
+                let noun = if count == 1 { "play" } else { "plays" };
+                warn!(
+                    account = id,
+                    skipped = count,
+                    reason,
+                    "#{}  ·  Skipped {count} {noun}  ·  {reason}",
+                    short_id(id)
+                );
+            }
+        }
+    }
+
     fn report(&mut self, previous: &Self, id: String, reason: String) {
-        if previous.0.get(&id) != Some(&reason) {
+        if previous.errors.get(&id) != Some(&reason) {
             warn!(
                 account = %id,
                 error = %reason,
                 "#{}  ·  {reason}  ·  retrying next poll", short_id(&id)
             );
         }
-        self.0.insert(id, reason);
+        self.errors.insert(id, reason);
     }
 
     fn success(&self, id: &str, result: &SyncResult, collection: &str) {
-        if self.0.contains_key(id) {
+        if self.errors.contains_key(id) {
             info!(account = id, "#{}  ·  Account recovered", short_id(id));
         }
         let mode = if result.latest.is_none() {
@@ -162,17 +218,11 @@ pub async fn cycle(
         .buffer_unordered(concurrency);
     let mut failed = 0;
     let mut inserted = 0;
+    let mut skipped = 0;
     while let Some((id, progress, result)) = results.next().await {
         inserted += progress.inserted;
-        if progress.skipped > 0 {
-            let skipped = progress.skipped;
-            let noun = if skipped == 1 { "item" } else { "items" };
-            warn!(
-                account = %id,
-                skipped,
-                "#{}  ·  Skipped {skipped} malformed history {noun}", short_id(&id)
-            );
-        }
+        skipped += progress.issues.malformed + progress.issues.conflicts + progress.issues.invalid;
+        failures.notices(&previous, &id, progress.issues);
         match result {
             Ok(()) => previous.success(&id, &progress, store.songs.name()),
             Err(error) => {
@@ -181,7 +231,7 @@ pub async fn cycle(
             }
         }
     }
-    logging::summary(total, failed, inserted, start.elapsed());
+    logging::summary(total, failed, inserted, skipped, start.elapsed());
     Ok(inserted)
 }
 
@@ -205,17 +255,49 @@ mod log_tests {
                 id,
                 &SyncResult {
                     inserted: 50,
-                    skipped: 0,
+                    issues: Issues::default(),
                     pages: 2,
                     latest: None,
                 },
                 "songs_test",
             );
-            logging::summary(3, 2, 50, Duration::from_millis(5410));
+            logging::summary(3, 2, 50, 0, Duration::from_millis(5410));
         });
         let mut output = String::new();
         read.read_to_string(&mut output).unwrap();
         output
+    }
+
+    #[test]
+    fn warnings_repeat_only_after_a_change_or_recovery() {
+        let (mut read, write) = std::io::pipe().unwrap();
+        let subscriber = logging::subscriber(tracing::Level::INFO, false, false, Arc::new(write));
+        tracing::subscriber::with_default(subscriber, || {
+            let mut previous = Failures::default();
+            for malformed in [1, 1, 2, 0, 1] {
+                let mut current = Failures::default();
+                let issues = Issues {
+                    malformed,
+                    future: true,
+                    conflicts: 1,
+                    invalid: 1,
+                };
+                current.notices(&previous, "account", issues);
+                previous = current;
+            }
+            logging::summary(1, 0, 3, 3, Duration::from_millis(30));
+        });
+        let mut text = String::new();
+        read.read_to_string(&mut text).unwrap();
+        assert_eq!(text.matches("malformed Spotify history").count(), 3);
+        for reason in [
+            "future-dated",
+            "conflicting MongoDB key",
+            "MongoDB validation failed",
+        ] {
+            assert_eq!(text.matches(reason).count(), 1);
+        }
+        assert!(text.contains("3 skipped"));
     }
 
     #[test]

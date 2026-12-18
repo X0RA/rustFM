@@ -10,12 +10,24 @@ use std::{
     sync::{Arc, LazyLock},
     time::Duration,
 };
-use tokio::{sync::Semaphore, time::timeout};
+use tokio::{
+    sync::Semaphore,
+    time::{Instant, timeout_at},
+};
 
 use crate::{crypto::TokenCipher, spotify::Token};
 
 const DB_TIMEOUT: Duration = Duration::from_secs(20);
-static DB_SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(32)));
+const READ_TIMEOUT: Duration = Duration::from_secs(15);
+const SLOT_COUNT: u32 = 32;
+static DB_SLOTS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(SLOT_COUNT as usize)));
+
+// A timed-out join may still have a token write in flight. Once polling has
+// stopped, acquiring every permit waits for those tasks to release theirs.
+pub async fn drain() {
+    let _permits = DB_SLOTS.clone().acquire_many_owned(SLOT_COUNT).await;
+}
 
 // Driver errors can contain credentials and document values. Only expose categories and codes.
 fn database_error(error: mongodb::error::Error) -> String {
@@ -48,19 +60,20 @@ async fn db_call<T: Send + 'static>(
 ) -> Result<T> {
     // The driver requires futures to be polled to completion. Time out the join,
     // leaving a bounded number of operations to finish even if the caller exits.
-    timeout(DB_TIMEOUT, async {
-        let permit = DB_SLOTS.clone().acquire_owned().await?;
-        tokio::spawn(async move {
-            let _permit = permit;
-            task.await
-        })
+    let deadline = Instant::now() + DB_TIMEOUT;
+    let permit = timeout_at(deadline, DB_SLOTS.clone().acquire_owned())
         .await
+        .context("MongoDB busy: timed out waiting for a free operation slot")??;
+    let handle = tokio::spawn(async move {
+        let _permit = permit;
+        task.await
+    });
+    timeout_at(deadline, handle)
+        .await
+        .with_context(|| format!("MongoDB {label} timed out"))?
         .ok()
         .context("MongoDB task failed")?
         .map_err(|err| anyhow::anyhow!("MongoDB {label}: {}", database_error(err)))
-    })
-    .await
-    .with_context(|| format!("MongoDB {label} timed out"))?
 }
 
 pub struct Store {
@@ -177,6 +190,7 @@ impl Store {
         db_call("account lookup", async move {
             users
                 .find(doc! {"spotifyTokens.refreshToken":{"$type":"string","$ne":""}})
+                .max_time(READ_TIMEOUT)
                 .projection(doc! {"email":1,"spotifyTokens":1})
                 .await?
                 .try_collect()
@@ -186,11 +200,37 @@ impl Store {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum PlayWrite {
+    Inserted,
+    Existing,
+    Conflict,
+    Invalid,
+}
+
+// Some legacy plays stored the same instant as an RFC 3339 string.
+fn same_play(stored: &Document, incoming: &Document) -> bool {
+    let at = match stored.get("playedAt") {
+        Some(Bson::DateTime(t)) => t.timestamp_millis(),
+        Some(Bson::String(s)) => match chrono::DateTime::parse_from_rfc3339(s) {
+            Ok(t) => t.timestamp_millis(),
+            Err(_) => return false,
+        },
+        _ => return false,
+    };
+    stored.get("userEmail") == incoming.get("userEmail")
+        && stored.get_str("songId").unwrap_or_default()
+            == incoming.get_str("songId").unwrap_or_default()
+        && incoming
+            .get_datetime("playedAt")
+            .is_ok_and(|t| t.timestamp_millis() == at)
+}
+
 // Small boundary for testing the polling loop without a running database.
 pub trait HistoryStore {
     async fn save_token(&self, account: &mut Account, token: Token) -> Result<()>;
-    async fn insert_play(&self, song: Document) -> Result<bool>;
-    async fn latest_play(&self, email: &str) -> Result<Option<i64>>;
+    async fn insert_play(&self, song: Document) -> Result<PlayWrite>;
+    async fn latest_play(&self, email: &str, through: Option<i64>) -> Result<Option<i64>>;
 }
 
 impl HistoryStore for Store {
@@ -240,10 +280,10 @@ impl HistoryStore for Store {
         Ok(())
     }
 
-    async fn insert_play(&self, mut song: Document) -> Result<bool> {
+    async fn insert_play(&self, mut song: Document) -> Result<PlayWrite> {
         let id = song.remove("_id").context("missing play ID")?;
         // Match legacy null and absent local IDs without seeding songId:null during upsert.
-        let mut key = doc! {"_id":id, "userEmail":song.get_str("userEmail")?,
+        let mut key = doc! {"_id":id.clone(), "userEmail":song.get_str("userEmail")?,
         "playedAt":song.get_datetime("playedAt")?};
         if let Some(value) = song.get("songId") {
             key.insert("songId", value.clone());
@@ -258,22 +298,54 @@ impl HistoryStore for Store {
             );
         }
         let songs = self.songs.clone();
-        let result = db_call("play write", async move {
-            songs
-                .update_one(key, doc! {"$setOnInsert":song})
+        db_call("play write", async move {
+            let result = songs
+                .update_one(key, doc! {"$setOnInsert":&song})
                 .upsert(true)
-                .await
+                .await;
+            let error = match result {
+                Ok(r) if r.upserted_id.is_some() => return Ok(PlayWrite::Inserted),
+                Ok(_) => return Ok(PlayWrite::Existing),
+                Err(e) => e,
+            };
+            // Only skip known document-specific rejections. An ambiguous write
+            // or a database outage must stop the batch before newer timestamps.
+            let code = match error.kind.as_ref() {
+                ErrorKind::Write(WriteFailure::WriteError(e)) => e.code,
+                ErrorKind::Command(e) => e.code,
+                _ => return Err(error),
+            };
+            match code {
+                121 => Ok(PlayWrite::Invalid),
+                11000 | 11001 => {
+                    let existing = songs
+                        .find_one(doc! {"_id":id})
+                        .projection(doc! {"playedAt":1,"songId":1,"userEmail":1})
+                        .max_time(READ_TIMEOUT)
+                        .await?;
+                    if existing.is_some_and(|row| same_play(&row, &song)) {
+                        Ok(PlayWrite::Existing)
+                    } else {
+                        Ok(PlayWrite::Conflict)
+                    }
+                }
+                _ => Err(error),
+            }
         })
-        .await?;
-        Ok(result.upserted_id.is_some())
+        .await
     }
 
-    async fn latest_play(&self, email: &str) -> Result<Option<i64>> {
+    async fn latest_play(&self, email: &str, through: Option<i64>) -> Result<Option<i64>> {
         let songs = self.songs.clone();
-        let filter = doc! {"userEmail": email, "playedAt": {"$type": "date"}};
+        let mut dates = doc! {"$type":"date"};
+        if let Some(limit) = through {
+            dates.insert("$lte", DateTime::from_millis(limit));
+        }
+        let filter = doc! {"userEmail": email, "playedAt": dates};
         let last = db_call("latest play lookup", async move {
             songs
                 .find_one(filter)
+                .max_time(READ_TIMEOUT)
                 .sort(doc! {"playedAt": -1})
                 .projection(doc! {"playedAt": 1, "_id": 0})
                 .await
@@ -290,7 +362,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn deadline_returns_without_cancelling_the_driver_task() {
-        let (send, recv) = tokio::sync::oneshot::channel();
+        let (send, mut recv) = tokio::sync::oneshot::channel();
         let result = db_call("test", async move {
             tokio::time::sleep(DB_TIMEOUT + Duration::from_secs(1)).await;
             send.send(()).unwrap();
@@ -298,6 +370,7 @@ mod tests {
         })
         .await;
         assert!(result.unwrap_err().to_string().contains("test timed out"));
-        recv.await.unwrap();
+        drain().await;
+        recv.try_recv().unwrap();
     }
 }
