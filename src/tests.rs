@@ -148,7 +148,7 @@ async fn rate_limit_and_pagination_guards() -> Result<()> {
 // Catch assertion failures too, then drop only this test's randomly named database.
 async fn database_test(test: impl AsyncFnOnce(&str, &str) -> Result<()>) -> Result<()> {
     let uri = std::env::var("TEST_MONGO_URL")?;
-    let name = format!("bunfm_test_{}", ObjectId::new().to_hex());
+    let name = format!("rustfm_test_{}", ObjectId::new().to_hex());
     let client = mongodb::Client::with_uri_str(&uri).await?;
     let result = AssertUnwindSafe(test(&uri, &name)).catch_unwind().await;
     let cleanup = client.database(&name).drop().await;

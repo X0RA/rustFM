@@ -88,7 +88,7 @@ pub fn startup(collection: &str, delay: Duration, concurrency: usize) {
         songs = collection,
         interval_ms = delay.as_millis() as u64,
         concurrency,
-        "bunFM started  ·  {collection}  ·  {} between polls  ·  concurrency {concurrency}",
+        "rustfm started  ·  {collection}  ·  {} between polls  ·  concurrency {concurrency}",
         interval(delay)
     );
 }

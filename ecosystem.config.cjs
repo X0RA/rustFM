@@ -1,8 +1,8 @@
 module.exports = {
   apps: [{
-    name: 'bunFM',
+    name: 'rustfm',
     cwd: __dirname,
-    script: './target/release/bunfm',
+    script: './target/release/rustfm',
     interpreter: 'none',
     exec_mode: 'fork',
     instances: 1,

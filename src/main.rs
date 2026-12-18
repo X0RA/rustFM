@@ -67,7 +67,7 @@ async fn main() -> Result<()> {
         required("SPOTIFY_CLIENT_ID")?,
         required("SPOTIFY_CLIENT_SECRET")?,
         Duration::from_millis(positive("SPOTIFY_REQUEST_TIMEOUT_MS", 10000)?),
-        setting("USER_AGENT", "bunfm/0.1"),
+        setting("USER_AGENT", "rustfm/0.1"),
     )?;
     let store = Store::connect(
         &required("MONGO_DB_URL")?,
@@ -122,6 +122,6 @@ async fn main() -> Result<()> {
     if timeout_at(deadline, store::drain()).await.is_err() {
         warn!("Shutdown deadline reached with pending MongoDB operations");
     }
-    info!("bunFM stopped");
+    info!("rustfm stopped");
     Ok(())
 }

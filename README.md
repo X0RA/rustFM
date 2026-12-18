@@ -1,4 +1,4 @@
-# bunFM
+# rustfm
 
 A Rust worker that records recently played Spotify tracks in MongoDB. It uses existing
 accounts and runs continuously. Registration stays outside this service.
@@ -9,11 +9,11 @@ From this directory, build with stable Rust and run a single instance.
 
 ```sh
 cargo build --release --locked
-./target/release/bunfm
+./target/release/rustfm
 ```
 
 For PM2, use `pm2 start ecosystem.config.cjs` after building. The process name is
-`bunFM`. Retire the old PM2 entry before switching over so that the two processes
+`rustfm`. Retire the old PM2 entry before switching over so that the two processes
 cannot race to refresh the same credentials. The PM2 config sets the working
 directory and allows 35 seconds for shutdown.
 
@@ -35,7 +35,7 @@ plaintext and AES-256-GCM tokens. It never prints credentials.
 | `SPOTIFY_REQUEST_TIMEOUT_MS` | 10000 ms per request |
 | `LOG_LEVEL` | info, or debug for per-account details |
 | `LOG_FORMAT` | text by default, or json for structured output |
-| `USER_AGENT` | Optional HTTP user agent, default bunfm/0.1 |
+| `USER_AGENT` | Optional HTTP user agent, default rustfm/0.1 |
 
 ## Reading the logs
 
