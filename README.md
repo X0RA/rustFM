@@ -3,7 +3,22 @@
 A Rust worker that records recently played Spotify tracks in MongoDB. It uses existing
 accounts and runs continuously. Registration stays outside this service.
 
-## Run
+## Download and run
+
+Each push to `main` publishes a [GitHub Release](https://github.com/X0RA/rustFM/releases/latest)
+after the tests and all five builds pass. The tag includes the build number and
+the first eight characters of the commit SHA.
+
+Choose the ZIP for Windows x86-64 or the tar.gz for Linux or macOS on x86-64
+or ARM64. On a Mac, use ARM64 for Apple Silicon and x86-64 for Intel.
+Compare the archive's SHA-256 hash with the release's `SHA256SUMS` before extracting.
+Each archive contains the executable, this README, and `.env.example`.
+
+Create or reuse your private `.env` in the extracted directory, then run
+`./rustfm` there (or `.\rustfm.exe` in PowerShell). When upgrading, stop the
+old process before starting the new one.
+
+## Build from source
 
 From this directory, build with stable Rust and run a single instance.
 
@@ -16,6 +31,8 @@ For PM2, use `pm2 start ecosystem.config.cjs` after building. The process name i
 `rustfm`. Retire the old PM2 entry before switching over so that the two processes
 cannot race to refresh the same credentials. The PM2 config sets the working
 directory and allows 35 seconds for shutdown.
+
+## Configuration
 
 The worker reads `.env` in its working directory. Process environment variables take
 precedence. For a fresh installation, use `.env.example` as a template. Keep the
