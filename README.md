@@ -44,18 +44,26 @@ account ID. Log levels are colored in interactive terminals. Set `NO_COLOR=1`
 to disable color. Use `LOG_FORMAT=json` for UTC timestamps, full account IDs
 and separate machine-readable fields.
 
-Each poll reports new plays, synced accounts, failures and elapsed time.
+Each poll reports confirmed inserts, synced accounts, failures and elapsed time.
+Confirmed writes still count if that account fails later in the same poll.
+Warnings count malformed items without logging their contents.
 A warning appears when an account first fails or the reason changes.
 Unchanged failures still count in each summary and retry on every poll.
 A recovery message appears when that account succeeds again.
 
 ## What gets saved
 
-Each cycle reads accounts with a nonempty `spotifyTokens.refreshToken` and uses
-their email, access token and expiry in epoch seconds. The worker refreshes
-missing access tokens and those within ten minutes of expiry. It retries a rejected history request once with
-fresh credentials. If Spotify returns a replacement refresh token the worker
-saves it. Otherwise it keeps the previous one.
+Each cycle loads accounts with a nonempty `spotifyTokens.refreshToken`. The
+worker refreshes missing or invalid access tokens and those within ten minutes
+of expiry. Expiry uses epoch seconds, including legacy fractional values.
+A missing or null expiry triggers a refresh. If Spotify rejects an existing
+access token, the worker refreshes and retries that page once. An account
+gets at most one refresh per poll. Revoked refresh tokens still require a new
+sign-in outside this service.
+
+The worker saves a rotated refresh token only if the stored refresh token
+still matches the one read at the start of the poll. It keeps the original
+refresh token when Spotify omits a replacement.
 
 Each account resumes from its latest BSON `playedAt` date in the configured
 `MONGO_SONGS_COLLECTION`, selected by `userEmail`. For example, switching from
@@ -64,10 +72,11 @@ that Spotify exposes, up to 50 items per page. Switching back resumes from
 `spotify_songs`. The worker ignores and preserves the legacy `lastPlayedAtCursor`
 on user records. Both collections still share account credentials.
 
-Spotify's `after` parameter is exclusive, so the worker requests one millisecond
-before the latest play. This lets it recover different tracks with identical
-timestamps. Deterministic play IDs prevent duplicate inserts. The worker cannot
-recover older history that Spotify no longer returns.
+The worker rechecks the ten minutes leading up to the latest saved play,
+including both endpoints. This covers late arrivals and plays sharing a timestamp.
+Deterministic IDs ensure that replays of saved records leave them unchanged.
+Plays that arrive outside this window or disappear from Spotify's recent
+history before polling may still be missed.
 
 A play retains the Bun identifier derived from email, track ID and UTC timestamp,
 the BSON date `playedAt`, and the original `userEmail`, `songId`, `title`, `artist`,
@@ -87,13 +96,23 @@ Startup ensures the original unique email index and the descending play-time
 index per user. The database account needs permission to create indexes, read
 users and songs, update credentials and upsert songs.
 
-The worker fetches and validates every page for one account before writing any
-plays for that account. It then upserts plays oldest first, leaving existing
-records unchanged. If a write fails, the next poll resumes from the latest
-successful write. Failed accounts retry on the next cycle. Check repeated warnings for revoked credentials,
-malformed plays or conflicting record IDs. A permanently invalid record can hold
-back that account's import. Rate limits apply across accounts. SIGTERM and SIGINT
-allow an active cycle up to 30 seconds to finish.
+The worker reads all pages before writing plays for an account. An empty page
+ends pagination. A repeated URL, unexpected endpoint, request failure or a
+chain longer than 20 pages stops that poll without committing a partial page
+sequence. Individual malformed items are skipped. Valid plays are upserted
+oldest first so the next poll can resume after an interrupted write.
+
+Database calls have a 20-second wait limit. In-flight operations may finish
+later, with at most 32 outstanding. Check the next poll for the stored result.
+A duplicate key warning can indicate a conflicting play ID. The worker reports
+database error categories without printing raw documents.
+
+Spotify requests have up to three attempts. History reads retry transient
+failures, including interrupted response bodies. Token refreshes avoid immediate
+retries after ambiguous failures because the token may already have rotated.
+Rate limits apply across accounts. The worker bounds the shared cooldown to
+1–600 seconds and defers waits over 30 seconds to the next cycle. SIGTERM and
+SIGINT allow an active cycle up to 30 seconds to finish.
 
 ## Verification
 
@@ -104,8 +123,8 @@ cargo test --locked
 ```
 
 For the two database integration tests, point `TEST_MONGO_URL` at a disposable
-MongoDB instance. These tests create randomly named databases, drop them after
-successful assertions and use a local mock Spotify server.
+MongoDB instance. These tests use a local mock Spotify server and randomly
+named databases. They attempt cleanup on success, errors and assertion panics.
 
 ```sh
 TEST_MONGO_URL=mongodb://127.0.0.1:27017 cargo test --locked -- --include-ignored

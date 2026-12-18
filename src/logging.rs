@@ -77,7 +77,7 @@ pub fn init(level: Level, format: &str) -> Result<()> {
         _ => bail!("LOG_FORMAT must be text or json"),
     };
     let color = io::stdout().is_terminal()
-        && env::var_os("NO_COLOR").is_none()
+        && env::var_os("NO_COLOR").is_none_or(|s| s.is_empty())
         && env::var("TERM").as_deref() != Ok("dumb");
     subscriber(level, json, color, io::stdout).init();
     Ok(())

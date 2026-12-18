@@ -8,36 +8,53 @@ use tracing::{debug, info, warn};
 
 use crate::{
     logging::{self, short_id},
+    models::Play,
     spotify::Spotify,
-    store::{Account, Store},
+    store::{Account, HistoryStore, Store},
 };
 
+// Revisit the last ten minutes so plays arriving out of order can still be inserted.
+pub const OVERLAP_MS: i64 = 10 * 60 * 1000;
+const MAX_PAGES: usize = 20;
+
+#[derive(Default)]
 pub struct SyncResult {
     pub inserted: usize,
+    pub skipped: usize,
     pages: usize,
     latest: Option<i64>,
 }
 
-pub async fn poll(store: &Store, spotify: &Spotify, mut account: Account) -> Result<SyncResult> {
-    if account.access.is_empty() || account.expires <= chrono::Utc::now().timestamp() + 600 {
+pub async fn poll(
+    store: &impl HistoryStore,
+    spotify: &Spotify,
+    mut account: Account,
+    progress: &mut SyncResult,
+) -> Result<()> {
+    let mut refreshed =
+        account.access.is_empty() || account.expires <= chrono::Utc::now().timestamp() + 600;
+    if refreshed {
         let token = spotify.refresh(&account.refresh).await?;
         store.save_token(&mut account, token).await?;
     }
 
-    let latest = store.latest_play(&account.email).await?;
-    // Spotify's after is exclusive. Replay the last millisecond in case a
-    // previous write stopped partway through a group with equal timestamps.
-    let mut url = spotify.first_page(latest.map(|at| at.saturating_sub(1)));
+    progress.latest = store.latest_play(&account.email).await?;
+    let since = progress.latest.map(|at| at.saturating_sub(OVERLAP_MS));
+    // Spotify's "after" is exclusive. Include the millisecond at the boundary.
+    let mut url = spotify.first_page(since.map(|at| at.saturating_sub(1)));
     let mut seen = HashSet::new();
     let mut pending = Vec::new();
-    let mut retried = false;
     loop {
+        ensure!(
+            seen.len() < MAX_PAGES,
+            "Spotify history exceeded the {MAX_PAGES}-page limit"
+        );
         ensure!(seen.insert(url.clone()), "repeated Spotify pagination URL");
         let page = match spotify.page(&url, &account.access).await? {
             Some(page) => page,
             None => {
-                ensure!(!retried, "Spotify rejected refreshed credentials");
-                retried = true;
+                ensure!(!refreshed, "Spotify rejected refreshed credentials");
+                refreshed = true;
                 let token = spotify.refresh(&account.refresh).await?;
                 store.save_token(&mut account, token).await?;
                 spotify
@@ -46,31 +63,36 @@ pub async fn poll(store: &Store, spotify: &Spotify, mut account: Account) -> Res
                     .context("Spotify rejected refreshed credentials")?
             }
         };
-        for play in page.items {
-            let song = play.document(&account.email)?;
-            let at = song.get_datetime("playedAt")?.timestamp_millis();
-            if latest.is_none_or(|last| at >= last) {
-                pending.push((at, song));
+        progress.pages += 1;
+        if page.items.is_empty() {
+            break;
+        }
+        for item in page.items {
+            let Ok(play) = serde_json::from_value::<Play>(item) else {
+                progress.skipped += 1;
+                continue;
+            };
+            let at = play.played_at.timestamp_millis();
+            if since.is_some_and(|lower| at < lower) {
+                continue;
+            }
+            match play.document(&account.email) {
+                Ok(song) => pending.push((at, song)),
+                Err(_) => progress.skipped += 1,
             }
         }
         let Some(next) = page.next else { break };
         url = spotify.next_page(&next)?;
     }
-    // Never expose a newer timestamp before all older plays have been saved.
-    // A page failure leaves the collection untouched. A write failure leaves
-    // a chronological prefix that the next poll can resume from.
+    // Never save a newer timestamp before the older valid plays. Progress is
+    // owned by the caller so a failed write cannot erase acknowledged counts.
     pending.sort_by_key(|(at, _)| *at);
-    let mut inserted = 0;
     for (_, song) in pending {
         if store.insert_play(song).await? {
-            inserted += 1;
+            progress.inserted += 1;
         }
     }
-    Ok(SyncResult {
-        inserted,
-        pages: seen.len(),
-        latest,
-    })
+    Ok(())
 }
 
 #[derive(Default)]
@@ -117,7 +139,7 @@ pub async fn cycle(
     spotify: &Spotify,
     concurrency: usize,
     failures: &mut Failures,
-) -> Result<()> {
+) -> Result<usize> {
     let start = Instant::now();
     let rows = store.accounts().await?;
     let total = rows.len();
@@ -130,35 +152,37 @@ pub async fn cycle(
                 .get_object_id("_id")
                 .map(|id| id.to_hex())
                 .unwrap_or_else(|_| row.get("_id").map(ToString::to_string).unwrap_or_default());
+            let mut progress = SyncResult::default();
             let result = match Account::read(&row, &store.cipher) {
-                Ok(account) => poll(store, spotify, account).await,
+                Ok(account) => poll(store, spotify, account, &mut progress).await,
                 Err(error) => Err(error),
             };
-            (id, result)
+            (id, progress, result)
         })
         .buffer_unordered(concurrency);
     let mut failed = 0;
     let mut inserted = 0;
-    while let Some((id, result)) = results.next().await {
+    while let Some((id, progress, result)) = results.next().await {
+        inserted += progress.inserted;
+        if progress.skipped > 0 {
+            let skipped = progress.skipped;
+            let noun = if skipped == 1 { "item" } else { "items" };
+            warn!(
+                account = %id,
+                skipped,
+                "#{}  ·  Skipped {skipped} malformed history {noun}", short_id(&id)
+            );
+        }
         match result {
-            Ok(sync) => {
-                inserted += sync.inserted;
-                previous.success(&id, &sync, store.songs.name());
-            }
+            Ok(()) => previous.success(&id, &progress, store.songs.name()),
             Err(error) => {
                 failed += 1;
-                // Driver errors can contain document values. Keep them out of logs.
-                let reason = if error.is::<mongodb::error::Error>() {
-                    "MongoDB operation failed".to_owned()
-                } else {
-                    error.to_string()
-                };
-                failures.report(&previous, id, reason);
+                failures.report(&previous, id, error.to_string());
             }
         }
     }
     logging::summary(total, failed, inserted, start.elapsed());
-    Ok(())
+    Ok(inserted)
 }
 
 #[cfg(test)]
@@ -181,6 +205,7 @@ mod log_tests {
                 id,
                 &SyncResult {
                     inserted: 50,
+                    skipped: 0,
                     pages: 2,
                     latest: None,
                 },

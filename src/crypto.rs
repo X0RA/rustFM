@@ -12,6 +12,10 @@ impl TokenCipher {
         Self((!secret.is_empty()).then(|| Aes256Gcm::new(&Sha256::digest(secret))))
     }
 
+    pub fn enabled(&self) -> bool {
+        self.0.is_some()
+    }
+
     pub fn seal(&self, value: &str) -> Result<String> {
         let Some(cipher) = &self.0 else {
             return Ok(value.to_owned());

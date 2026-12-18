@@ -4,8 +4,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, redirect::Policy};
-use serde::Deserialize;
+use reqwest::{Client, Method, RequestBuilder, StatusCode, Url, redirect::Policy};
+use serde::{Deserialize, de::DeserializeOwned};
 use tokio::time::sleep;
 
 use crate::models::Page;
@@ -71,55 +71,75 @@ impl Spotify {
         Ok(url)
     }
 
-    async fn send(&self, request: RequestBuilder) -> Result<Response> {
+    async fn wait_for_cooldown(&self) -> Result<()> {
+        // Other requests can extend this shared deadline. Bound our total wait.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let until = *self.rate_limit.lock().unwrap();
+            let wait = until.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                return Ok(());
+            }
+            ensure!(until <= deadline, "Spotify cooldown, retry next poll");
+            sleep(wait + Duration::from_millis(rand::random_range(0..=200))).await;
+        }
+    }
+
+    async fn send<T: DeserializeOwned>(&self, builder: RequestBuilder) -> Result<Option<T>> {
+        let request = builder.build().ok().context("invalid Spotify request")?;
+        let history = request.method() == Method::GET;
+        let action = if history {
+            "history request"
+        } else {
+            "token refresh"
+        };
+        // Only GETs are safe to retry after an ambiguous failure. A refresh
+        // token may already have rotated if we lost the POST response.
         for attempt in 0..3 {
-            // A different account can extend the shared cooldown while we sleep.
-            loop {
-                let wait = self
-                    .rate_limit
-                    .lock()
-                    .unwrap()
-                    .saturating_duration_since(Instant::now());
-                if wait.is_zero() {
-                    break;
-                }
-                ensure!(
-                    wait <= Duration::from_secs(30),
-                    "Spotify cooldown, retry next poll"
-                );
-                sleep(wait).await;
-            }
-            let response = request
+            self.wait_for_cooldown().await?;
+            let req = request
                 .try_clone()
-                .context("unrepeatable Spotify request")?
-                .send()
-                .await;
-            match response {
+                .context("unrepeatable Spotify request")?;
+            let response = self.http.execute(req).await;
+            let failure = match response {
                 Ok(r) if r.status() == StatusCode::TOO_MANY_REQUESTS => {
-                    let seconds = r
-                        .headers()
-                        .get("retry-after")
-                        .and_then(|h| h.to_str().ok())
-                        .and_then(|s| s.parse::<u32>().ok())
-                        .unwrap_or(5);
-                    let retry = Instant::now() + Duration::from_secs(seconds.into());
+                    let delay =
+                        retry_delay(r.headers().get("retry-after").and_then(|h| h.to_str().ok()));
                     let mut until = self.rate_limit.lock().unwrap();
-                    *until = (*until).max(retry);
+                    *until = (*until).max(Instant::now() + delay);
+                    continue;
                 }
-                Ok(r) if r.status().is_server_error() => {
-                    if attempt == 2 {
-                        bail!("Spotify HTTP {}", r.status());
+                Ok(r) if history && r.status() == StatusCode::UNAUTHORIZED => return Ok(None),
+                Ok(r) if !r.status().is_success() => {
+                    if !history || !r.status().is_server_error() || attempt == 2 {
+                        bail!("Spotify {action} failed (HTTP {})", r.status());
                     }
-                    sleep(Duration::from_secs(1 << attempt)).await;
+                    None
                 }
-                Ok(r) => return Ok(r),
-                Err(e) => {
-                    if attempt == 2 || !(e.is_timeout() || e.is_connect() || e.is_request()) {
-                        return Err(e.without_url().into());
+                Ok(r) => match r.bytes().await {
+                    Ok(bytes) => {
+                        let decoded = serde_json::from_slice(&bytes).ok().with_context(|| {
+                            format!("Spotify {action} returned invalid JSON or fields")
+                        })?;
+                        return Ok(Some(decoded));
                     }
-                    sleep(Duration::from_secs(1 << attempt)).await;
-                }
+                    Err(e) => Some(e),
+                },
+                Err(e) => Some(e),
+            };
+            if let Some(error) = failure
+                && (attempt == 2 || (!history && !error.is_connect()))
+            {
+                let reason = if error.is_timeout() {
+                    "timed out"
+                } else if error.is_connect() {
+                    "could not connect"
+                } else {
+                    "connection or response body interrupted"
+                };
+                bail!("Spotify {action} {reason}");
             }
+            sleep(Duration::from_secs(1 << attempt)).await;
         }
         bail!("Spotify rate limit exhausted")
     }
@@ -133,32 +153,31 @@ impl Spotify {
                 ("grant_type", "refresh_token"),
                 ("refresh_token", refresh_token),
             ]);
-        let response = self.send(request).await?;
-        ensure!(
-            response.status().is_success(),
-            "Spotify token refresh failed (HTTP {})",
-            response.status()
-        );
-        response.json().await.ok().context("invalid token response")
+        self.send(request).await?.context("missing token response")
     }
 
     // A 401 lets the caller refresh credentials and replay this page once.
     pub async fn page(&self, url: &Url, access: &str) -> Result<Option<Page>> {
-        let response = self
-            .send(self.http.get(url.clone()).bearer_auth(access))
-            .await?;
-        if response.status() == StatusCode::UNAUTHORIZED {
-            return Ok(None);
-        }
-        ensure!(
-            response.status().is_success(),
-            "Spotify history request failed (HTTP {})",
-            response.status()
-        );
-        response
-            .json()
+        self.send(self.http.get(url.clone()).bearer_auth(access))
             .await
-            .ok()
-            .context("invalid history response")
+    }
+}
+
+fn retry_delay(header: Option<&str>) -> Duration {
+    let seconds = header
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(5);
+    Duration::from_secs(seconds.clamp(1, 600))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cooldown_bounds() {
+        assert_eq!(retry_delay(Some("  24 ")).as_secs(), 24);
+        assert_eq!(retry_delay(Some("0")).as_secs(), 1);
+        assert_eq!(retry_delay(Some("4294967295")).as_secs(), 600);
+        assert_eq!(retry_delay(Some("unknown")).as_secs(), 5);
     }
 }

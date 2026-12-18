@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
 use mongodb::bson::{self, Document, doc};
 use serde::Deserialize;
@@ -6,13 +6,13 @@ use serde_json::Value;
 
 #[derive(Deserialize)]
 pub struct Page {
-    pub items: Vec<Play>,
+    pub items: Vec<Value>,
     pub next: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub struct Play {
-    pub played_at: String,
+    pub played_at: DateTime<Utc>,
     pub track: Value,
     pub context: Option<Value>,
 }
@@ -59,9 +59,7 @@ fn artists(value: &Value) -> Option<Vec<Document>> {
 
 impl Play {
     pub fn document(&self, email: &str) -> Result<Document> {
-        let at = DateTime::parse_from_rfc3339(&self.played_at)
-            .context("invalid played_at")?
-            .with_timezone(&Utc);
+        let at = self.played_at;
         let t = &self.track;
         let album = &t["album"];
         let id = t["id"].as_str().filter(|s| !s.is_empty());
@@ -75,8 +73,10 @@ impl Play {
             "userEmail": email,
             "playedAt": bson::DateTime::from_millis(at.timestamp_millis()),
         };
+        if let Some(id) = id {
+            song.insert("songId", id);
+        }
         for (key, value) in [
-            ("songId", &t["id"]),
             ("title", &t["name"]),
             ("uri", &t["uri"]),
             ("album", &album["name"]),

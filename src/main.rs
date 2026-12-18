@@ -76,12 +76,10 @@ async fn main() -> Result<()> {
         &setting("MONGO_SONGS_COLLECTION", "spotify_songs"),
         TokenCipher::new(&setting("TOKEN_CRYPTO_KEY", "")),
     )
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!("MongoDB startup failed, check connection, credentials and indexes")
-    })?;
+    .await?;
     logging::startup(store.songs.name(), delay, concurrency);
     let mut failures = tracker::Failures::default();
+    let mut load_failure = None;
     let stop = shutdown();
     tokio::pin!(stop);
     loop {
@@ -89,8 +87,17 @@ async fn main() -> Result<()> {
         tokio::pin!(cycle);
         tokio::select! {
             result = &mut cycle => {
-                if result.is_err() {
-                    error!("Could not load accounts from MongoDB. Retrying next poll.");
+                match result {
+                    Ok(_) => {
+                        if load_failure.take().is_some() { info!("Account loading recovered"); }
+                    }
+                    Err(err) => {
+                        let reason = err.to_string();
+                        if load_failure.as_ref() != Some(&reason) {
+                            error!(error = %reason, "{reason}. Retrying next poll.");
+                            load_failure = Some(reason);
+                        }
+                    }
                 }
             }
             signal = &mut stop => {
