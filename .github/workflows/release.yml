@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
 
+# Keep release versions in push order, including quick successive pushes.
+concurrency:
+  group: rustfm-releases
+  queue: max
+
 permissions:
   contents: read
 
@@ -59,9 +64,9 @@ jobs:
           - platform: windows-x86_64
             runner: windows-2025
           - platform: macos-x86_64
-            runner: macos-15-intel
+            runner: macos-26-intel
           - platform: macos-arm64
-            runner: macos-15
+            runner: macos-26
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     steps:
@@ -76,10 +81,8 @@ jobs:
             ~/.cargo/registry
             target/release
           key: cargo-release-${{ matrix.runner }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
-          # The last key lets the first run reuse the original per-runner caches.
           restore-keys: |
             cargo-release-${{ matrix.runner }}-${{ steps.rust.outputs.version }}-
-            cargo-${{ matrix.runner }}-${{ hashFiles('Cargo.lock') }}
       - name: Build release binary
         env:
           AWS_LC_SYS_PREBUILT_NASM: "1"
@@ -113,6 +116,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: rustfm-*
@@ -128,26 +134,8 @@ jobs:
           done
           unzip -Z1 rustfm-windows-x86_64.zip | sort | diff - <(printf '%s\n' .env.example README.md rustfm.exe)
           sha256sum rustfm-*.tar.gz rustfm-*.zip > SHA256SUMS
-      - name: Publish GitHub Release
-        working-directory: dist
-        shell: bash
+      - name: Publish versioned release and update latest
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: |
-          tag="build-$GITHUB_RUN_NUMBER-${GITHUB_SHA:0:8}"
-          # A rerun can finish a partial upload without replacing a published build.
-          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft); then
-            if [[ "$draft" == false ]]; then exit 0; fi
-          else
-            gh release create "$tag" --draft --target "$GITHUB_SHA" \
-              --title "rustfm build $GITHUB_RUN_NUMBER" \
-              --notes "Built from $GITHUB_SHA. Download the archive for your platform and verify it against SHA256SUMS. See README.md for configuration."
-          fi
-          gh release upload "$tag" --clobber rustfm-*.tar.gz rustfm-*.zip SHA256SUMS
-          # An older build finishing out of order should not replace the latest build.
-          latest=false
-          if [[ $(gh api "repos/$GH_REPO/commits/main" --jq .sha) == "$GITHUB_SHA" ]]; then
-            latest=true
-          fi
-          gh release edit "$tag" --draft=false --latest="$latest"
+        run: python3 .github/scripts/release.py

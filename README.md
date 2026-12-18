@@ -4,7 +4,7 @@ A Rust worker that continuously saves recently played Spotify tracks to MongoDB 
 
 ## Quick start
 
-Download your archive from the [latest GitHub release](https://github.com/X0RA/rustFM/releases/latest).
+Download your archive from the [latest GitHub release](https://github.com/X0RA/rustFM/releases/latest). Each successful push to `main` publishes a versioned release such as `v0.1.0` and moves the `latest` tag.
 
 | Platform | Architecture | Run after setup |
 | --- | --- | --- |
