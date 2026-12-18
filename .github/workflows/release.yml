@@ -7,6 +7,9 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   test:
     runs-on: ubuntu-24.04
@@ -20,11 +23,28 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - &rust
+        name: Set up Rust
+        id: rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          echo "version=$(rustc +stable -V | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
+      - name: Cache test dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target/debug
+          key: cargo-test-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          restore-keys: |
+            cargo-test-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-
       - name: Run unit and MongoDB integration tests
         env:
           TEST_MONGO_URL: mongodb://127.0.0.1:27017
         run: cargo +stable test --locked -- --include-ignored
+      - name: Exclude rustfm test binaries from the cache
+        run: cargo +stable clean --locked -p rustfm --profile dev
 
   build:
     name: Build ${{ matrix.platform }}
@@ -48,13 +68,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --no-self-update
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - *rust
+      - name: Cache release dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             target/release
-          key: cargo-${{ matrix.runner }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-release-${{ matrix.runner }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          # The last key lets the first run reuse the original per-runner caches.
+          restore-keys: |
+            cargo-release-${{ matrix.runner }}-${{ steps.rust.outputs.version }}-
+            cargo-${{ matrix.runner }}-${{ hashFiles('Cargo.lock') }}
       - name: Build release binary
         env:
           AWS_LC_SYS_PREBUILT_NASM: "1"
@@ -78,6 +103,8 @@ jobs:
           compression-level: 0
           retention-days: 3
           overwrite: true
+      - name: Exclude the packaged binary from the cache
+        run: cargo +stable clean --locked -p rustfm --release
 
   publish:
     needs: [test, build]
