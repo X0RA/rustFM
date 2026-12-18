@@ -1,0 +1,28 @@
+[package]
+name = "bunfm"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+aes-gcm = "0.10"
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+dotenvy = "0.15"
+futures-util = "0.3"
+hex = "0.4"
+mongodb = "3.11"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "form", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json","env-filter"] }
+
+[dev-dependencies]
+wiremock = "0.6"
+
+[profile.dev]
+debug = 0

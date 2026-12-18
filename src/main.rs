@@ -1,0 +1,115 @@
+mod crypto;
+mod logging;
+mod models;
+mod spotify;
+mod store;
+#[cfg(test)]
+mod tests;
+mod tracker;
+
+use crate::{crypto::TokenCipher, spotify::Spotify, store::Store};
+use anyhow::{Context, Result, ensure};
+use std::{env, path::Path, time::Duration};
+use tokio::time::{sleep, timeout};
+use tracing::{Level, error, info, warn};
+
+fn required(key: &str) -> Result<String> {
+    env::var(key)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .with_context(|| format!("missing {key}"))
+}
+
+fn setting(key: &str, default: &str) -> String {
+    env::var(key)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default.to_owned())
+}
+
+fn positive(key: &str, default: u64) -> Result<u64> {
+    let n = setting(key, &default.to_string())
+        .parse::<u64>()
+        .with_context(|| format!("invalid {key}"))?;
+    ensure!(n > 0 && n <= u32::MAX.into(), "{key} out of range");
+    Ok(n)
+}
+
+async fn shutdown() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {
+            res=tokio::signal::ctrl_c()=>res?,
+            _=term.recv()=>(),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await?;
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let path = Path::new(".env");
+    if path.try_exists()? {
+        dotenvy::from_path(path).ok().context("cannot parse .env")?;
+    }
+    let level = setting("LOG_LEVEL", "info")
+        .parse::<Level>()
+        .context("invalid LOG_LEVEL")?;
+    logging::init(level, &setting("LOG_FORMAT", "text"))?;
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let delay = Duration::from_millis(positive("SONG_CHECK_INTERVAL_MS", 120000)?);
+    let concurrency = positive("CONCURRENCY_LIMIT", 3)? as usize;
+    let spotify = Spotify::new(
+        required("SPOTIFY_CLIENT_ID")?,
+        required("SPOTIFY_CLIENT_SECRET")?,
+        Duration::from_millis(positive("SPOTIFY_REQUEST_TIMEOUT_MS", 10000)?),
+        setting("USER_AGENT", "bunfm/0.1"),
+    )?;
+    let store = Store::connect(
+        &required("MONGO_DB_URL")?,
+        &required("MONGO_DB_NAME")?,
+        &setting("MONGO_USERS_COLLECTION", "spotify_users"),
+        &setting("MONGO_SONGS_COLLECTION", "spotify_songs"),
+        TokenCipher::new(&setting("TOKEN_CRYPTO_KEY", "")),
+    )
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!("MongoDB startup failed, check connection, credentials and indexes")
+    })?;
+    logging::startup(store.songs.name(), delay, concurrency);
+    let mut failures = tracker::Failures::default();
+    let stop = shutdown();
+    tokio::pin!(stop);
+    loop {
+        let cycle = tracker::cycle(&store, &spotify, concurrency, &mut failures);
+        tokio::pin!(cycle);
+        tokio::select! {
+            result = &mut cycle => {
+                if result.is_err() {
+                    error!("Could not load accounts from MongoDB. Retrying next poll.");
+                }
+            }
+            signal = &mut stop => {
+                signal?;
+                info!("Finishing the current poll before shutdown");
+                if timeout(Duration::from_secs(30), cycle).await.is_err() {
+                    warn!("Shutdown timed out. Unfinished polls will resume from saved plays.");
+                }
+                break;
+            }
+        }
+        tokio::select! {
+            _ = sleep(delay) => (),
+            signal = &mut stop => {
+                signal?;
+                break;
+            }
+        }
+    }
+    info!("bunFM stopped");
+    Ok(())
+}
