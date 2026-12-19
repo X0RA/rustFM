@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use tracing::{Level, Subscriber};
 use tracing_subscriber::{
     filter::Targets,
@@ -20,7 +20,7 @@ struct LocalTime;
 
 impl FormatTime for LocalTime {
     fn format_time(&self, out: &mut Writer<'_>) -> fmt::Result {
-        write!(out, "{}", chrono::Local::now().format("%H:%M:%S"))
+        write!(out, "{}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"))
     }
 }
 
@@ -43,7 +43,10 @@ pub(crate) fn subscriber<W>(level: Level, json: bool, color: bool, writer: W) ->
 where
     W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
 {
-    let layer = output::layer().with_target(false).with_writer(writer);
+    let targets = Targets::new()
+        .with_target(env!("CARGO_CRATE_NAME"), level)
+        .with_default(level.min(Level::WARN));
+    let layer = output::layer().with_writer(writer);
     let format = if json {
         layer
             .json()
@@ -53,6 +56,7 @@ where
     } else {
         layer
             .with_timer(LocalTime)
+            .with_target(false)
             .with_ansi(color)
             .fmt_fields(debug_fn(|out, field, value| {
                 // Text messages already include the useful fields. JSON retains
@@ -65,22 +69,65 @@ where
             }))
             .boxed()
     };
-    tracing_subscriber::registry()
-        .with(Targets::new().with_target(env!("CARGO_CRATE_NAME"), level))
-        .with(format)
+    tracing_subscriber::registry().with(targets).with(format)
 }
 
-pub fn init(level: Level, format: &str) -> Result<()> {
-    let json = match format.to_ascii_lowercase().as_str() {
-        "text" => false,
-        "json" => true,
-        _ => bail!("LOG_FORMAT must be text or json"),
+fn use_json(format: &str, terminal: bool, pm2: bool) -> Result<bool> {
+    match format.trim().to_ascii_lowercase().as_str() {
+        "" | "text" => Ok(false),
+        "auto" => Ok(!terminal && !pm2),
+        "json" => Ok(true),
+        _ => bail!("LOG_FORMAT must be auto, text or json"),
+    }
+}
+
+pub fn init() -> Result<()> {
+    let level = env::var("LOG_LEVEL").unwrap_or_default();
+    let level = match level.trim() {
+        "" => Level::INFO,
+        value => value.parse().context("Invalid LOG_LEVEL")?,
     };
-    let color = io::stdout().is_terminal()
+    // PM2 pipes both streams, but its log viewer is normally read by people.
+    let pm2 = env::var_os("pm_id").is_some();
+    let terminal = io::stdout().is_terminal();
+    let json = use_json(&env::var("LOG_FORMAT").unwrap_or_default(), terminal, pm2)?;
+    let color = terminal
+        && io::stderr().is_terminal()
+        && !pm2
         && env::var_os("NO_COLOR").is_none_or(|s| s.is_empty())
         && env::var("TERM").as_deref() != Ok("dumb");
-    subscriber(level, json, color, io::stdout).init();
+    let writer = io::stderr.with_max_level(Level::WARN).or_else(io::stdout);
+    subscriber(level, json, color, writer).init();
     Ok(())
+}
+
+#[test]
+fn pm2_uses_text_unless_json_is_explicit() {
+    assert!(!use_json("", false, false).unwrap());
+    assert!(!use_json("auto", false, true).unwrap());
+    assert!(!use_json("auto", true, false).unwrap());
+    assert!(use_json("auto", false, false).unwrap());
+    assert!(use_json("JSON", false, true).unwrap());
+    assert!(!use_json("text", false, false).unwrap());
+    assert!(use_json("invalid", true, false).is_err());
+}
+
+#[test]
+fn text_filters_dependency_noise_and_keeps_warnings_on_one_line() {
+    use std::{io::Read, sync::Arc};
+    let (mut read, write) = io::pipe().unwrap();
+    let logs = subscriber(Level::DEBUG, false, false, Arc::new(write));
+    tracing::subscriber::with_default(logs, || {
+        tracing::debug!(target: "rustls::client", "TLS handshake");
+        tracing::info!(target: "mongodb", "Connection ready");
+        tracing::warn!(target: "mongodb", "Connection\nfailed");
+        tracing::debug!("Account loaded");
+    });
+    let mut text = String::new();
+    read.read_to_string(&mut text).unwrap();
+    assert_eq!(text.lines().count(), 2, "{text}");
+    assert!(text.contains("WARN Connection failed"));
+    assert!(text.contains("DEBUG Account loaded"));
 }
 
 pub fn startup(collection: &str, delay: Duration, concurrency: usize) {

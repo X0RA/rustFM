@@ -1,54 +1,54 @@
 # rustfm
 
-A Rust worker that continuously saves recently played Spotify tracks to MongoDB for existing authorized accounts. Account registration and OAuth sign-in stay outside this service.
+Syncs recently played Spotify tracks to MongoDB for already-authorized accounts. By default, rustfm reads `spotify_users`, writes to `spotify_songs` and waits **two minutes** between polls.
 
 ## Quick start
 
-Download your archive from the [latest GitHub release](https://github.com/X0RA/rustFM/releases/latest). Each successful push to `main` publishes a versioned release such as `v0.1.0` and moves the `latest` tag.
+1. Download your archive from the [**latest release**](https://github.com/X0RA/rustFM/releases/latest), verify it against `SHA256SUMS` and extract it.
+2. Reuse your `.env`, or copy [`.env.example`](.env.example) to `.env` and fill in the [required settings](#configuration).
+3. Start with [**PM2**](#pm2-and-logging) or run the binary from the extracted directory.
 
-| Platform | Architecture | Run after setup |
+| Platform | Architecture | Run directly |
 | --- | --- | --- |
-| Linux | `x86_64` or `arm64` | `./rustfm` |
-| macOS | `arm64` for Apple Silicon or `x86_64` for Intel | `./rustfm` |
-| Windows | `x86_64` | `.\rustfm.exe` in PowerShell |
+| **Linux** | `x86_64` or `arm64` | `./rustfm` |
+| **macOS** | `arm64` (Apple silicon) | `./rustfm` |
+| **Windows** | `x86_64` | `.\rustfm.exe` |
 
-1. Verify the archive against `SHA256SUMS` and extract it.
-2. Copy `.env.example` to `.env` and fill in the settings below, or reuse your existing `.env`.
-3. Run the command for your platform from the extracted directory.
-
-Run only **one instance** per account set. Stop any older process before upgrading or switching over so workers cannot race to refresh Spotify tokens.
+> [!IMPORTANT]
+> Run **one instance per account set** to avoid competing token refreshes. Reuse the original `TOKEN_CRYPTO_KEY` for encrypted tokens. Leaving it blank stores newly refreshed tokens in plaintext.
 
 ## Configuration
 
-`rustfm` reads `.env` from its working directory. Process environment variables take precedence. Keep `.env` private.
+Environment variables override `.env` settings. Keep `.env` and logs private.
 
-| Required settings | What to use |
+| Required setting | Value |
 | --- | --- |
+| `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET` | Credentials for the Spotify app that authorized the accounts |
 | `MONGO_DB_URL`, `MONGO_DB_NAME` | MongoDB connection string and database containing the accounts |
-| `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET` | Credentials for the Spotify app that authorized those accounts |
 
-**Reuse the original `TOKEN_CRYPTO_KEY`** to read encrypted tokens. Leaving the key blank stores newly refreshed tokens in plaintext.
+Each poll loads accounts with `spotifyTokens.refreshToken` and resumes from the latest valid `playedAt` in `MONGO_SONGS_COLLECTION`. A 10-minute overlap catches late plays without duplicates. The worker ignores future timestamps and the legacy `lastPlayedAtCursor` field.
 
-By default, rustfm reads `spotify_users`, writes to `spotify_songs`, and waits two minutes between polls. See `.env.example` for collection names, timing, concurrency, and logging options.
+## PM2 and logging
 
-## Resume behavior
+Stop any existing instance first, then run PM2 from the directory containing `ecosystem.config.cjs`.
 
-Each poll loads accounts with a `spotifyTokens.refreshToken` and resumes from each account's latest `playedAt` in `MONGO_SONGS_COLLECTION` (ignoring future-dated plays and legacy `lastPlayedAtCursor`). A 10-minute overlap window catches late arrivals, while deterministic IDs keep saved plays unchanged.
+```sh
+pm2 start ecosystem.config.cjs
+pm2 logs rustfm --lines 50
+pm2 logs rustfm --err       # Warnings and errors only
+```
 
-## Build and test from source
+Logs default to `info` in plain text. Use `LOG_LEVEL=debug` for per-account sync details or `LOG_FORMAT=json` for structured logs. Restart with `pm2 restart rustfm` after editing `.env`.
 
-Build and run with stable Rust.
+## Build and test
+
+Build with stable Rust to produce the binary in `target/release/`.
 
 ```sh
 cargo build --release --locked
-./target/release/rustfm
-```
-
-For PM2, run `pm2 start ecosystem.config.cjs` after building. Stop any previous instance first.
-
-The second test command includes integration tests. Point `TEST_MONGO_URL` at a disposable MongoDB instance.
-
-```sh
 cargo test --locked
-TEST_MONGO_URL=mongodb://127.0.0.1:27017 cargo test --locked -- --include-ignored
 ```
+
+For integration tests, point `TEST_MONGO_URL` at a **disposable MongoDB instance** and run `cargo test --locked -- --include-ignored`.
+
+Successful builds on `main` publish a versioned release and move the `latest` tag.

@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
 
-# Keep release versions in push order, including quick successive pushes.
+# Queue successive releases so only one run allocates a version at a time.
 concurrency:
   group: rustfm-releases
   queue: max
@@ -63,8 +63,6 @@ jobs:
             runner: ubuntu-22.04-arm
           - platform: windows-x86_64
             runner: windows-2025
-          - platform: macos-x86_64
-            runner: macos-26-intel
           - platform: macos-arm64
             runner: macos-26
     runs-on: ${{ matrix.runner }}
@@ -91,13 +89,13 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           mkdir dist
-          tar -czf dist/rustfm-${{ matrix.platform }}.tar.gz README.md .env.example -C target/release rustfm
+          tar -czf dist/rustfm-${{ matrix.platform }}.tar.gz README.md ecosystem.config.cjs .env.example -C target/release rustfm
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist
-          Compress-Archive -LiteralPath 'target/release/rustfm.exe', 'README.md', '.env.example' -DestinationPath 'dist/rustfm-${{ matrix.platform }}.zip'
+          Compress-Archive -LiteralPath 'target/release/rustfm.exe', 'README.md', 'ecosystem.config.cjs', '.env.example' -DestinationPath 'dist/rustfm-${{ matrix.platform }}.zip'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rustfm-${{ matrix.platform }}
@@ -129,10 +127,10 @@ jobs:
         shell: bash
         run: |
           export LC_ALL=C
-          for file in rustfm-{linux,macos}-{x86_64,arm64}.tar.gz; do
-            tar -tzf "$file" | sort | diff - <(printf '%s\n' .env.example README.md rustfm)
+          for file in rustfm-{linux-x86_64,linux-arm64,macos-arm64}.tar.gz; do
+            tar -tzf "$file" | sort | diff - <(printf '%s\n' README.md ecosystem.config.cjs .env.example rustfm | sort)
           done
-          unzip -Z1 rustfm-windows-x86_64.zip | sort | diff - <(printf '%s\n' .env.example README.md rustfm.exe)
+          unzip -Z1 rustfm-windows-x86_64.zip | sort | diff - <(printf '%s\n' README.md ecosystem.config.cjs .env.example rustfm.exe | sort)
           sha256sum rustfm-*.tar.gz rustfm-*.zip > SHA256SUMS
       - name: Publish versioned release and update latest
         env:

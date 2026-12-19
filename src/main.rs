@@ -11,7 +11,7 @@ use crate::{crypto::TokenCipher, spotify::Spotify, store::Store};
 use anyhow::{Context, Result, ensure};
 use std::{env, path::Path, time::Duration};
 use tokio::time::{Instant, sleep, timeout_at};
-use tracing::{Level, error, info, warn};
+use tracing::{error, info, warn};
 
 fn required(key: &str) -> Result<String> {
     env::var(key)
@@ -56,10 +56,15 @@ async fn main() -> Result<()> {
     if path.try_exists()? {
         dotenvy::from_path(path).ok().context("cannot parse .env")?;
     }
-    let level = setting("LOG_LEVEL", "info")
-        .parse::<Level>()
-        .context("invalid LOG_LEVEL")?;
-    logging::init(level, &setting("LOG_FORMAT", "text"))?;
+    logging::init()?;
+    if let Err(e) = start().await {
+        error!(error = %e, "rustfm stopped  ·  {e}");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+async fn start() -> Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let delay = Duration::from_millis(positive("SONG_CHECK_INTERVAL_MS", 120000)?);
     let concurrency = positive("CONCURRENCY_LIMIT", 3)? as usize;
@@ -67,7 +72,7 @@ async fn main() -> Result<()> {
         required("SPOTIFY_CLIENT_ID")?,
         required("SPOTIFY_CLIENT_SECRET")?,
         Duration::from_millis(positive("SPOTIFY_REQUEST_TIMEOUT_MS", 10000)?),
-        setting("USER_AGENT", "rustfm/0.1"),
+        setting("USER_AGENT", concat!("rustfm/", env!("CARGO_PKG_VERSION"))),
     )?;
     let store = Store::connect(
         &required("MONGO_DB_URL")?,
